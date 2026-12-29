@@ -221,7 +221,12 @@ function parseFlexibleDate(val) {
 router.post('/import', protect, async (req, res) => {
   try {
     const rawBills = Array.isArray(req.body?.bills) ? req.body.bills : [];
-    const duplicateMode = req.body?.duplicateMode === 'overwrite' ? 'overwrite' : 'skip';
+    const duplicateMode =
+      req.body?.duplicateMode === 'overwrite'
+        ? 'overwrite'
+        : req.body?.duplicateMode === 'allow'
+          ? 'allow'
+          : 'skip';
 
     if (rawBills.length === 0) {
       return res.status(400).json({ message: 'No bills provided to import' });
@@ -308,11 +313,14 @@ router.post('/import', protect, async (req, res) => {
         placeOfSupply: String(b.customer?.placeOfSupply || b.placeOfSupply || '').trim(),
       };
 
-      const existing = await Invoice.findOne({
-        financialYear,
-        serialNumber,
-        isDeleted: false,
-      });
+      const existing =
+        duplicateMode === 'allow'
+          ? null
+          : await Invoice.findOne({
+              financialYear,
+              serialNumber,
+              isDeleted: false,
+            });
 
       if (existing) {
         if (duplicateMode === 'skip') {
