@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: suzen-bill-server-duplicate
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: HOST
+        value: 0.0.0.0
+      - key: CLIENT_URL
+        value: https://suzenchemicalsbills-duplicate.pages.dev
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        value: admin@suzen7489.com
+      - key: ADMIN_PASSWORD
+        sync: false
