@@ -7,8 +7,10 @@ import Expense from '../models/Expense.js';
 import Payment from '../models/Payment.js';
 import StockValuation from '../models/StockValuation.js';
 import AuditLog from '../models/AuditLog.js';
-import { protect, requireOwner } from '../middleware/auth.js';
-import { getIndianFinancialYear, getFinancialYearBounds } from '../utils/financialYear.js';
+import { protect, requireAdmin, requireOwner } from '../middleware/auth.js';
+import { getIndianFinancialYear, getFinancialYearYmdBounds } from '../utils/financialYear.js';
+import { diffDaysYmd, getYmdParts, normalizeYmd, todayYmd } from '../utils/dateUtils.js';
+import { formatItemUnitCount, normalizeUnit } from '../utils/unitHelpers.js';
 import {
   computeDueDate,
   computeStockSummary,
@@ -16,7 +18,6 @@ import {
   recalculatePurchasePaymentStatus,
   resolvePaymentStatus,
   round2,
-  startOfDayUTC,
 } from '../utils/accountingHelpers.js';
 import { diffObjects, logAudit } from '../utils/auditLogger.js';
 
@@ -44,10 +45,12 @@ function escapeRegex(str) {
 
 function buildDateFilter(field, from, to, fy) {
   const filter = {};
-  if (from || to) {
+  const fromYmd = normalizeYmd(from);
+  const toYmd = normalizeYmd(to);
+  if (fromYmd || toYmd) {
     filter[field] = {};
-    if (from) filter[field].$gte = new Date(`${from}T00:00:00.000Z`);
-    if (to) filter[field].$lte = new Date(`${to}T23:59:59.999Z`);
+    if (fromYmd) filter[field].$gte = fromYmd;
+    if (toYmd) filter[field].$lte = toYmd;
   } else if (fy) {
     filter.financialYear = String(fy).trim();
   }
@@ -87,7 +90,7 @@ router.get('/receivables', protect, async (req, res) => {
       customers.map((c) => [c.name.trim().toLowerCase(), c])
     );
 
-    const today = startOfDayUTC(new Date());
+    const today = todayYmd();
     const ageing = {
       bucket0_30: 0,
       bucket31_60: 0,
@@ -111,7 +114,8 @@ router.get('/receivables', protect, async (req, res) => {
         customerByName.get(String(inv.customer?.name || '').trim().toLowerCase());
 
       const creditDays = cust?.creditDays ?? 30;
-      const dueDate = inv.dueDate || computeDueDate(inv.invoiceDate, creditDays);
+      const invYmd = normalizeYmd(inv.invoiceDate);
+      const dueDate = normalizeYmd(inv.dueDate) || computeDueDate(invYmd, creditDays);
       const resolved = resolvePaymentStatus({
         totalAmount: inv.grandTotal,
         paidAmount: inv.paidAmount || 0,
@@ -119,10 +123,9 @@ router.get('/receivables', protect, async (req, res) => {
         isCancelled: inv.isCancelled,
       });
 
-      const invDate = startOfDayUTC(new Date(inv.invoiceDate));
-      const ageDays = Math.max(0, Math.floor((today - invDate) / 86400000));
+      const ageDays = Math.max(0, diffDaysYmd(invYmd, today));
       const overdueDays = dueDate
-        ? Math.max(0, Math.floor((today - startOfDayUTC(new Date(dueDate))) / 86400000))
+        ? Math.max(0, diffDaysYmd(dueDate, today))
         : 0;
 
       ageing.totalCollected = round2(ageing.totalCollected + resolved.paidAmount);
@@ -213,7 +216,7 @@ router.post('/payments', protect, async (req, res) => {
       return res.status(400).json({ message: 'Payment amount must be greater than zero' });
     }
 
-    const pDate = paymentDate ? new Date(paymentDate) : new Date();
+    const pDate = normalizeYmd(paymentDate) || todayYmd();
     const financialYear = getIndianFinancialYear(pDate);
 
     let resolvedPartyType = partyType || (type === 'payment' ? 'supplier' : 'customer');
@@ -339,7 +342,7 @@ router.put('/payments/:id', protect, async (req, res) => {
       return res.status(400).json({ message: 'Amount must be greater than zero' });
     }
 
-    const pDate = req.body.paymentDate ? new Date(req.body.paymentDate) : existing.paymentDate;
+    const pDate = req.body.paymentDate ? normalizeYmd(req.body.paymentDate) || existing.paymentDate : existing.paymentDate;
     existing.paymentDate = pDate;
     existing.financialYear = getIndianFinancialYear(pDate);
     existing.amount = numAmount;
@@ -416,12 +419,20 @@ function computePurchaseNumbers(body) {
       const quantity = Math.max(0, Number(i.quantity) || 0);
       const rate = Math.max(0, Number(i.rate) || 0);
       const amount = round2(quantity * rate);
+      const rawUnitCount =
+        i.unitCount !== null && i.unitCount !== undefined && i.unitCount !== ''
+          ? Math.max(0, Number(i.unitCount) || 0)
+          : null;
+      const unitCount = rawUnitCount && rawUnitCount > 0 ? rawUnitCount : null;
+      const packUnit = normalizeUnit(i.packUnit, '');
       return {
         productId: i.productId || null,
         name: String(i.name).trim(),
         hsnCode: String(i.hsnCode || '').trim(),
         quantity,
-        unit: String(i.unit || 'LTR').toUpperCase().trim(),
+        unit: normalizeUnit(i.unit, 'LTR'),
+        unitCount,
+        packUnit,
         rate,
         amount,
       };
@@ -452,6 +463,7 @@ function computePurchaseNumbers(body) {
     sgstAmount,
     igstRate,
     igstAmount,
+    itcEligible: body.itcEligible !== undefined ? Boolean(body.itcEligible) : true,
     totalAmount,
   };
 }
@@ -527,10 +539,10 @@ router.post('/purchases', protect, async (req, res) => {
       return res.status(404).json({ message: 'Supplier is required' });
     }
 
-    const purchaseDate = req.body.purchaseDate ? new Date(req.body.purchaseDate) : new Date();
+    const purchaseDate = normalizeYmd(req.body.purchaseDate) || todayYmd();
     const financialYear = getIndianFinancialYear(purchaseDate);
     const dueDate = req.body.dueDate
-      ? new Date(req.body.dueDate)
+      ? normalizeYmd(req.body.dueDate)
       : computeDueDate(purchaseDate, supplier.creditDays ?? 30);
 
     const calc = computePurchaseNumbers(req.body);
@@ -627,10 +639,10 @@ router.put('/purchases/:id', protect, async (req, res) => {
 
     if (req.body.billNumber) existing.billNumber = String(req.body.billNumber).trim();
     if (req.body.purchaseDate) {
-      existing.purchaseDate = new Date(req.body.purchaseDate);
+      existing.purchaseDate = normalizeYmd(req.body.purchaseDate) || existing.purchaseDate;
       existing.financialYear = getIndianFinancialYear(existing.purchaseDate);
     }
-    if (req.body.dueDate) existing.dueDate = new Date(req.body.dueDate);
+    if (req.body.dueDate) existing.dueDate = normalizeYmd(req.body.dueDate);
     if (req.body.description !== undefined)
       existing.description = String(req.body.description || '').trim();
     if (req.body.notes !== undefined) existing.notes = String(req.body.notes || '').trim();
@@ -783,7 +795,7 @@ router.post('/expenses', protect, async (req, res) => {
       return res.status(400).json({ message: 'Description and positive amount are required' });
     }
 
-    const eDate = expenseDate ? new Date(expenseDate) : new Date();
+    const eDate = normalizeYmd(expenseDate) || todayYmd();
     const expense = await Expense.create({
       expenseDate: eDate,
       financialYear: getIndianFinancialYear(eDate),
@@ -827,7 +839,7 @@ router.put('/expenses/:id', protect, async (req, res) => {
     };
 
     if (req.body.expenseDate) {
-      existing.expenseDate = new Date(req.body.expenseDate);
+      existing.expenseDate = normalizeYmd(req.body.expenseDate) || existing.expenseDate;
       existing.financialYear = getIndianFinancialYear(existing.expenseDate);
     }
     if (req.body.category) existing.category = req.body.category;
@@ -963,15 +975,15 @@ router.get('/ledger', protect, async (req, res) => {
       return res.status(400).json({ message: 'partyId is required' });
     }
 
-    let rangeStart = null;
-    let rangeEnd = null;
+    let rangeStartYmd = null;
+    let rangeEndYmd = null;
     if (from || to) {
-      rangeStart = from ? new Date(`${from}T00:00:00.000Z`) : null;
-      rangeEnd = to ? new Date(`${to}T23:59:59.999Z`) : null;
+      rangeStartYmd = from ? normalizeYmd(from) : null;
+      rangeEndYmd = to ? normalizeYmd(to) : null;
     } else if (fy) {
-      const bounds = getFinancialYearBounds(fy);
-      rangeStart = bounds.startDate;
-      rangeEnd = bounds.endDate;
+      const bounds = getFinancialYearYmdBounds(fy);
+      rangeStartYmd = bounds.startYmd;
+      rangeEndYmd = bounds.endYmd;
     }
 
     let party = null;
@@ -997,12 +1009,19 @@ router.get('/ledger', protect, async (req, res) => {
 
       const activeInvIds = new Set(invoices.map((inv) => String(inv._id)));
       for (const inv of invoices) {
+        const itemsText = (inv.items || [])
+          .map((i) => {
+            const uTxt = formatItemUnitCount(i);
+            const qTxt = `${i.quantity} ${normalizeUnit(i.unit, 'LTR')}`;
+            return `${i.name} (${uTxt ? `${uTxt} · ${qTxt}` : qTxt})`;
+          })
+          .join(', ');
         rawEntries.push({
           id: `inv_${inv._id}`,
-          date: inv.invoiceDate,
+          date: normalizeYmd(inv.invoiceDate) || inv.invoiceDate,
           voucherType: 'Sales',
           voucherNo: `#${inv.serialNumber}`,
-          particulars: `Sales — Tax Invoice #${inv.serialNumber}`,
+          particulars: `Sales — Tax Invoice #${inv.serialNumber}${itemsText ? ` · ${itemsText}` : ''}`,
           debit: round2(inv.grandTotal),
           credit: 0,
         });
@@ -1015,7 +1034,7 @@ router.get('/ledger', protect, async (req, res) => {
         }
         rawEntries.push({
           id: `pay_${pay._id}`,
-          date: pay.paymentDate,
+          date: normalizeYmd(pay.paymentDate) || pay.paymentDate,
           voucherType: 'Receipt',
           voucherNo: pay.referenceNumber || pay.mode,
           particulars: `Receipt (${pay.mode})${pay.referenceNumber ? ` Ref: ${pay.referenceNumber}` : ''}${
@@ -1044,12 +1063,21 @@ router.get('/ledger', protect, async (req, res) => {
 
       const activePurIds = new Set(purchases.map((pur) => String(pur._id)));
       for (const pur of purchases) {
+        const itemsText = (pur.items || [])
+          .map((i) => {
+            const uTxt = formatItemUnitCount(i);
+            const qTxt = `${i.quantity} ${normalizeUnit(i.unit, 'LTR')}`;
+            return `${i.name} (${uTxt ? `${uTxt} · ${qTxt}` : qTxt})`;
+          })
+          .join(', ');
         rawEntries.push({
           id: `pur_${pur._id}`,
-          date: pur.purchaseDate,
+          date: normalizeYmd(pur.purchaseDate) || pur.purchaseDate,
           voucherType: 'Purchase',
           voucherNo: `#${pur.billNumber}`,
-          particulars: `Purchase — Bill #${pur.billNumber}${pur.description ? ` (${pur.description})` : ''}`,
+          particulars: `Purchase — Bill #${pur.billNumber}${
+            itemsText ? ` (${itemsText})` : pur.description ? ` (${pur.description})` : ''
+          }`,
           debit: 0,
           credit: round2(pur.totalAmount),
         });
@@ -1062,7 +1090,7 @@ router.get('/ledger', protect, async (req, res) => {
         }
         rawEntries.push({
           id: `pay_${pay._id}`,
-          date: pay.paymentDate,
+          date: normalizeYmd(pay.paymentDate) || pay.paymentDate,
           voucherType: 'Payment',
           voucherNo: pay.referenceNumber || pay.mode,
           particulars: `Payment (${pay.mode})${pay.referenceNumber ? ` Ref: ${pay.referenceNumber}` : ''}${
@@ -1074,7 +1102,7 @@ router.get('/ledger', protect, async (req, res) => {
       }
     }
 
-    rawEntries.sort((a, b) => new Date(a.date) - new Date(b.date));
+    rawEntries.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
 
     // Signed balance convention: positive = Dr, negative = Cr
     let runningSigned =
@@ -1084,12 +1112,12 @@ router.get('/ledger', protect, async (req, res) => {
 
     const visibleEntries = [];
     for (const entry of rawEntries) {
-      const entryDate = new Date(entry.date);
-      if (rangeStart && entryDate < rangeStart) {
+      const entryYmd = normalizeYmd(entry.date);
+      if (rangeStartYmd && entryYmd < rangeStartYmd) {
         runningSigned = round2(runningSigned + entry.debit - entry.credit);
         continue;
       }
-      if (rangeEnd && entryDate > rangeEnd) {
+      if (rangeEndYmd && entryYmd > rangeEndYmd) {
         continue;
       }
       visibleEntries.push(entry);
@@ -1139,15 +1167,15 @@ router.get('/cash-bank-book', protect, async (req, res) => {
     const isCash = book === 'cash';
     const modes = isCash ? ['Cash'] : ['UPI', 'Bank', 'Cheque'];
 
-    let rangeStart = null;
-    let rangeEnd = null;
+    let rangeStartYmd = null;
+    let rangeEndYmd = null;
     if (from || to) {
-      rangeStart = from ? new Date(`${from}T00:00:00.000Z`) : null;
-      rangeEnd = to ? new Date(`${to}T23:59:59.999Z`) : null;
+      rangeStartYmd = from ? normalizeYmd(from) : null;
+      rangeEndYmd = to ? normalizeYmd(to) : null;
     } else if (fy) {
-      const bounds = getFinancialYearBounds(fy);
-      rangeStart = bounds.startDate;
-      rangeEnd = bounds.endDate;
+      const bounds = getFinancialYearYmdBounds(fy);
+      rangeStartYmd = bounds.startYmd;
+      rangeEndYmd = bounds.endYmd;
     }
 
     const [payments, expenses, activeInvoices, activePurchases] = await Promise.all([
@@ -1202,17 +1230,17 @@ router.get('/cash-bank-book', protect, async (req, res) => {
       });
     }
 
-    allEntries.sort((a, b) => new Date(a.date) - new Date(b.date));
+    allEntries.sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
 
     let runningBalance = 0;
     const filtered = [];
     for (const entry of allEntries) {
-      const d = new Date(entry.date);
-      if (rangeStart && d < rangeStart) {
+      const dYmd = normalizeYmd(entry.date);
+      if (rangeStartYmd && dYmd < rangeStartYmd) {
         runningBalance = round2(runningBalance + entry.debit - entry.credit);
         continue;
       }
-      if (rangeEnd && d > rangeEnd) {
+      if (rangeEndYmd && dYmd > rangeEndYmd) {
         continue;
       }
       filtered.push(entry);
@@ -1253,25 +1281,25 @@ router.get('/cash-bank-book', protect, async (req, res) => {
 // GET /api/accounts/pnl?fy=2026-27&month=
 router.get('/pnl', protect, async (req, res) => {
   try {
-    const currentFY = getIndianFinancialYear(new Date());
+    const currentFY = getIndianFinancialYear(todayYmd());
     const fy = String(req.query.fy || currentFY).trim();
     const monthParam = req.query.month ? Number(req.query.month) : null;
-    const { startDate, endDate } = getFinancialYearBounds(fy);
+    const { startYear, startYmd, endYmd } = getFinancialYearYmdBounds(fy);
 
     const [invoices, purchases, expenses, stockSummary] = await Promise.all([
       Invoice.find({
         isDeleted: false,
         isCancelled: { $ne: true },
-        invoiceDate: { $gte: startDate, $lte: endDate },
+        invoiceDate: { $gte: startYmd, $lte: endYmd },
       }),
       Purchase.find({
         isDeleted: false,
         isCancelled: { $ne: true },
-        purchaseDate: { $gte: startDate, $lte: endDate },
+        purchaseDate: { $gte: startYmd, $lte: endYmd },
       }),
       Expense.find({
         isDeleted: false,
-        expenseDate: { $gte: startDate, $lte: endDate },
+        expenseDate: { $gte: startYmd, $lte: endYmd },
       }),
       computeStockSummary(fy),
     ]);
@@ -1305,8 +1333,8 @@ router.get('/pnl', protect, async (req, res) => {
     };
 
     for (const inv of invoices) {
-      const m = new Date(inv.invoiceDate).getUTCMonth() + 1;
-      const bucket = monthStats.get(m);
+      const m = getYmdParts(inv.invoiceDate)?.month;
+      const bucket = m ? monthStats.get(m) : null;
       if (bucket) {
         bucket.salesExclGst = round2(bucket.salesExclGst + (Number(inv.taxableValue) || 0));
         bucket.outputCgst = round2(bucket.outputCgst + (Number(inv.cgstAmount) || 0));
@@ -1316,21 +1344,23 @@ router.get('/pnl', protect, async (req, res) => {
     }
 
     for (const pur of purchases) {
-      const m = new Date(pur.purchaseDate).getUTCMonth() + 1;
-      const bucket = monthStats.get(m);
+      const m = getYmdParts(pur.purchaseDate)?.month;
+      const bucket = m ? monthStats.get(m) : null;
       if (bucket) {
         bucket.purchasesExclGst = round2(
           bucket.purchasesExclGst + (Number(pur.taxableAmount) || 0)
         );
-        bucket.inputCgst = round2(bucket.inputCgst + (Number(pur.cgstAmount) || 0));
-        bucket.inputSgst = round2(bucket.inputSgst + (Number(pur.sgstAmount) || 0));
-        bucket.inputIgst = round2(bucket.inputIgst + (Number(pur.igstAmount) || 0));
+        if (pur.itcEligible !== false) {
+          bucket.inputCgst = round2(bucket.inputCgst + (Number(pur.cgstAmount) || 0));
+          bucket.inputSgst = round2(bucket.inputSgst + (Number(pur.sgstAmount) || 0));
+          bucket.inputIgst = round2(bucket.inputIgst + (Number(pur.igstAmount) || 0));
+        }
       }
     }
 
     for (const exp of expenses) {
-      const m = new Date(exp.expenseDate).getUTCMonth() + 1;
-      const bucket = monthStats.get(m);
+      const m = getYmdParts(exp.expenseDate)?.month;
+      const bucket = m ? monthStats.get(m) : null;
       const amt = Number(exp.amount) || 0;
       if (bucket) {
         bucket.expenses = round2(bucket.expenses + amt);
@@ -1375,19 +1405,21 @@ router.get('/pnl', protect, async (req, res) => {
     let closingStock = stockSummary.closingStockValue;
 
     if (monthParam) {
-      const fyStartYear = startDate.getUTCFullYear();
-      const calYear = monthParam >= 4 ? fyStartYear : fyStartYear + 1;
-      const monthStart = new Date(Date.UTC(calYear, monthParam - 1, 1, 0, 0, 0, 0));
-      const monthEnd = new Date(Date.UTC(calYear, monthParam, 0, 23, 59, 59, 999));
+      const calYear = monthParam >= 4 ? startYear : startYear + 1;
+      const lastDay = new Date(Date.UTC(calYear, monthParam, 0)).getUTCDate();
+      const monthEndYmd = `${calYear}-${String(monthParam).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 
       if (monthParam === 4) {
         openingStock = stockSummary.openingStockValue;
       } else {
-        const prevEnd = new Date(monthStart.getTime() - 1);
-        const prevStock = await computeStockSummary(fy, prevEnd);
+        const prevMonth = monthParam === 1 ? 12 : monthParam - 1;
+        const prevYear = monthParam === 1 ? calYear - 1 : calYear;
+        const prevLastDay = new Date(Date.UTC(prevYear, prevMonth, 0)).getUTCDate();
+        const prevEndYmd = `${prevYear}-${String(prevMonth).padStart(2, '0')}-${String(prevLastDay).padStart(2, '0')}`;
+        const prevStock = await computeStockSummary(fy, prevEndYmd);
         openingStock = prevStock.closingStockValue;
       }
-      const endStock = await computeStockSummary(fy, monthEnd);
+      const endStock = await computeStockSummary(fy, monthEndYmd);
       closingStock = endStock.closingStockValue;
     }
 
@@ -1464,7 +1496,7 @@ router.get('/audit-logs', protect, async (req, res) => {
 });
 
 // DELETE /api/accounts/audit-logs (clears all change log history)
-router.delete('/audit-logs', protect, async (req, res) => {
+router.delete('/audit-logs', protect, requireAdmin, async (req, res) => {
   try {
     const result = await AuditLog.deleteMany({});
     return res.json({

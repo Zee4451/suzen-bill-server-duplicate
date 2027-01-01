@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { normalizeYmd, todayYmd } from '../utils/dateUtils.js';
 
 const purchaseItemSchema = new mongoose.Schema(
   {
@@ -11,6 +12,8 @@ const purchaseItemSchema = new mongoose.Schema(
     hsnCode: { type: String, trim: true, default: '' },
     quantity: { type: Number, required: true, min: 0 },
     unit: { type: String, trim: true, uppercase: true, default: 'LTR' },
+    unitCount: { type: Number, default: null, min: 0 },
+    packUnit: { type: String, trim: true, uppercase: true, default: '' },
     rate: { type: Number, required: true, min: 0 },
     amount: { type: Number, required: true, min: 0 },
   },
@@ -25,14 +28,16 @@ const purchaseSchema = new mongoose.Schema(
       trim: true,
     },
     purchaseDate: {
-      type: Date,
+      type: String,
       required: true,
-      default: Date.now,
+      default: () => todayYmd(),
+      set: (v) => normalizeYmd(v) || todayYmd(),
       index: true,
     },
     dueDate: {
-      type: Date,
+      type: String,
       default: null,
+      set: (v) => (v ? normalizeYmd(v) : null),
     },
     financialYear: {
       type: String,
@@ -82,6 +87,10 @@ const purchaseSchema = new mongoose.Schema(
     sgstAmount: { type: Number, default: 0, min: 0 },
     igstRate: { type: Number, default: 0, min: 0 },
     igstAmount: { type: Number, default: 0, min: 0 },
+    itcEligible: {
+      type: Boolean,
+      default: true,
+    },
     totalAmount: {
       type: Number,
       required: true,

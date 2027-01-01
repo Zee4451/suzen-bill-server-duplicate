@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { normalizeYmd, todayYmd } from '../utils/dateUtils.js';
 
 const paymentSchema = new mongoose.Schema(
   {
@@ -9,9 +10,10 @@ const paymentSchema = new mongoose.Schema(
       index: true,
     },
     paymentDate: {
-      type: Date,
+      type: String,
       required: true,
-      default: Date.now,
+      default: () => todayYmd(),
+      set: (v) => normalizeYmd(v) || todayYmd(),
       index: true,
     },
     financialYear: {

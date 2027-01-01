@@ -110,10 +110,10 @@ router.put('/change-password', protect, async (req, res) => {
   }
 });
 
-// POST /api/auth/register (admin + owner unlocked only)
+// POST /api/auth/register (admin/super_admin + owner unlocked only)
 router.post('/register', protect, requireOwner, async (req, res) => {
   try {
-    if (req.user.role !== 'admin') {
+    if (!['admin', 'super_admin'].includes(req.user.role)) {
       return res.status(403).json({ message: 'Admin privileges required' });
     }
     const { name, email, password, role } = req.body || {};
@@ -127,12 +127,17 @@ router.post('/register', protect, requireOwner, async (req, res) => {
       return res.status(409).json({ message: 'An account with this email already exists' });
     }
 
+    let nextRole = role === 'staff' ? 'staff' : 'admin';
+    if (role === 'super_admin' && req.user.role === 'super_admin') {
+      nextRole = 'super_admin';
+    }
+
     const passwordHash = await bcrypt.hash(password, 12);
     const created = await User.create({
       name: typeof name === 'string' && name.trim() ? name.trim() : 'Staff User',
       email: normalizedEmail,
       passwordHash,
-      role: role === 'staff' ? 'staff' : 'admin',
+      role: nextRole,
     });
 
     return res.status(201).json({
@@ -158,10 +163,10 @@ router.get('/owner-status', protect, async (req, res) => {
   }
 });
 
-// POST /api/auth/owner-setup (first-time setup by admin when no Owner PIN is configured yet)
+// POST /api/auth/owner-setup (first-time setup by admin/super_admin when no Owner PIN is configured yet)
 router.post('/owner-setup', protect, async (req, res) => {
   try {
-    if (req.user.role !== 'admin') {
+    if (!['admin', 'super_admin'].includes(req.user.role)) {
       return res.status(403).json({ message: 'Only admin can configure the Owner password' });
     }
     const cleanPin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';

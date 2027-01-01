@@ -47,4 +47,28 @@ export async function seedDefaults() {
     });
     console.log(`Seeded default admin user: ${email}`);
   }
+
+  // 3. Ensure at least one Super Admin user exists if configured via env
+  const superAdminCount = await User.countDocuments({ role: 'super_admin' });
+  if (
+    superAdminCount === 0 &&
+    process.env.SUPER_ADMIN_EMAIL &&
+    process.env.SUPER_ADMIN_PASSWORD
+  ) {
+    const saEmail = process.env.SUPER_ADMIN_EMAIL.toLowerCase().trim();
+    const existingByEmail = await User.findOne({ email: saEmail });
+    if (existingByEmail) {
+      existingByEmail.role = 'super_admin';
+      await existingByEmail.save();
+    } else {
+      const passwordHash = await bcrypt.hash(process.env.SUPER_ADMIN_PASSWORD, 12);
+      await User.create({
+        name: 'Suzen Super Admin',
+        email: saEmail,
+        passwordHash,
+        role: 'super_admin',
+      });
+    }
+    console.log(`Ensured super_admin user: ${saEmail}`);
+  }
 }

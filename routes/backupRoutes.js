@@ -9,12 +9,25 @@ import Expense from '../models/Expense.js';
 import Payment from '../models/Payment.js';
 import StockValuation from '../models/StockValuation.js';
 import AuditLog from '../models/AuditLog.js';
-import { protect, requireOwner } from '../middleware/auth.js';
+import ReceivablePayable from '../models/ReceivablePayable.js';
+import { protect, requireAdmin, requireOwner } from '../middleware/auth.js';
 import { decryptBackupPayload, encryptBackupPayload } from '../utils/backupCrypto.js';
+import { executeSafeRestore, validateBackupCollections } from '../utils/backupRestore.js';
+import { getScheduledBackupStatus } from '../services/scheduledBackup.js';
 import { logAudit } from '../utils/auditLogger.js';
 
 const router = express.Router();
-router.use(protect, requireOwner);
+router.use(protect, requireAdmin, requireOwner);
+
+// GET /api/backup/status
+router.get('/status', async (req, res) => {
+  try {
+    const status = await getScheduledBackupStatus();
+    return res.json(status);
+  } catch (error) {
+    return res.status(500).json({ message: error.message || 'Failed to read backup status' });
+  }
+});
 
 // POST /api/backup/export
 router.post('/export', async (req, res) => {
@@ -31,6 +44,7 @@ router.post('/export', async (req, res) => {
       payments,
       stockValuations,
       auditLogs,
+      receivablePayables,
     ] = await Promise.all([
       Settings.find().select('-ownerPinHash').lean(),
       Customer.find().lean(),
@@ -42,6 +56,7 @@ router.post('/export', async (req, res) => {
       Payment.find().lean(),
       StockValuation.find().lean(),
       AuditLog.find().sort({ createdAt: -1 }).limit(1000).lean(),
+      req.user.role === 'super_admin' ? ReceivablePayable.find().lean() : Promise.resolve([]),
     ]);
 
     const snapshot = {
@@ -58,6 +73,7 @@ router.post('/export', async (req, res) => {
         payments,
         stockValuations,
         auditLogs,
+        ...(req.user.role === 'super_admin' ? { receivablePayables } : {}),
       },
     };
 
@@ -82,29 +98,43 @@ router.post('/restore', async (req, res) => {
   try {
     const { backupData, passphrase } = req.body;
     const decrypted = decryptBackupPayload(backupData, passphrase);
-    const cols = decrypted?.collections;
-    if (!cols || !Array.isArray(cols.invoices)) {
-      return res.status(400).json({ message: 'Backup payload is missing required collections' });
-    }
+    const cols = validateBackupCollections(decrypted);
 
-    const restoreCollection = async (Model, docs) => {
-      if (!Array.isArray(docs)) return;
-      await Model.deleteMany({});
-      if (docs.length > 0) {
-        await Model.insertMany(docs, { ordered: false });
-      }
-    };
+    // Preserve live owner lock PIN credentials since backups intentionally omit ownerPinHash
+    const currentSettings = await Settings.findOne({ key: 'company_settings' })
+      .select('ownerPinHash ownerPinVersion')
+      .lean();
+    const sanitizedSettingsDocs = Array.isArray(cols.settings)
+      ? cols.settings.map((doc) => ({
+          ...doc,
+          ...(doc.key === 'company_settings' && !doc.ownerPinHash && currentSettings?.ownerPinHash
+            ? {
+                ownerPinHash: currentSettings.ownerPinHash,
+                ownerPinVersion: currentSettings.ownerPinVersion ?? 0,
+              }
+            : {}),
+        }))
+      : undefined;
 
-    await Promise.all([
-      restoreCollection(Settings, cols.settings),
-      restoreCollection(Customer, cols.customers),
-      restoreCollection(Supplier, cols.suppliers),
-      restoreCollection(Product, cols.products),
-      restoreCollection(Invoice, cols.invoices),
-      restoreCollection(Purchase, cols.purchases),
-      restoreCollection(Expense, cols.expenses),
-      restoreCollection(Payment, cols.payments),
-      restoreCollection(StockValuation, cols.stockValuations),
+    await executeSafeRestore([
+      { name: 'settings', Model: Settings, docs: sanitizedSettingsDocs },
+      { name: 'customers', Model: Customer, docs: cols.customers },
+      { name: 'suppliers', Model: Supplier, docs: cols.suppliers },
+      { name: 'products', Model: Product, docs: cols.products },
+      { name: 'invoices', Model: Invoice, docs: cols.invoices },
+      { name: 'purchases', Model: Purchase, docs: cols.purchases },
+      { name: 'expenses', Model: Expense, docs: cols.expenses },
+      { name: 'payments', Model: Payment, docs: cols.payments },
+      { name: 'stockValuations', Model: StockValuation, docs: cols.stockValuations },
+      ...(req.user.role === 'super_admin' && Array.isArray(cols.receivablePayables)
+        ? [
+            {
+              name: 'receivablePayables',
+              Model: ReceivablePayable,
+              docs: cols.receivablePayables,
+            },
+          ]
+        : []),
     ]);
 
     await logAudit({

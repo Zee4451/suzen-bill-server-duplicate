@@ -1,5 +1,22 @@
 import mongoose from 'mongoose';
 
+const unitConversionSchema = new mongoose.Schema(
+  {
+    unit: {
+      type: String,
+      required: true,
+      trim: true,
+      uppercase: true,
+    },
+    factorToBase: {
+      type: Number,
+      required: true,
+      min: 0.0001,
+    },
+  },
+  { _id: false }
+);
+
 const productSchema = new mongoose.Schema(
   {
     name: {
@@ -28,6 +45,10 @@ const productSchema = new mongoose.Schema(
       trim: true,
       uppercase: true,
       default: 'LTR',
+    },
+    unitConversions: {
+      type: [unitConversionSchema],
+      default: [],
     },
     defaultRate: {
       type: Number,

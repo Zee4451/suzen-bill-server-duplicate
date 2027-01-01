@@ -31,6 +31,10 @@ const settingsSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    stampUrl: {
+      type: String,
+      default: '',
+    },
     gstin: {
       type: String,
       trim: true,
@@ -101,6 +105,14 @@ const settingsSchema = new mongoose.Schema(
       type: Number,
       default: 50,
       min: 0,
+    },
+    allowDuplicateBills: {
+      type: Boolean,
+      default: false,
+    },
+    allowRepeatedSerialNumbers: {
+      type: Boolean,
+      default: false,
     },
     ownerPinHash: {
       type: String,

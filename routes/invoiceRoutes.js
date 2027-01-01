@@ -2,16 +2,21 @@ import express from 'express';
 import Invoice from '../models/Invoice.js';
 import Customer from '../models/Customer.js';
 import Product from '../models/Product.js';
+import Payment from '../models/Payment.js';
 import Settings from '../models/Settings.js';
 import { protect } from '../middleware/auth.js';
 import { getIndianFinancialYear } from '../utils/financialYear.js';
 import { amountToIndianWords } from '../utils/amountInWords.js';
+import { normalizeYmd, todayYmd } from '../utils/dateUtils.js';
+import { normalizeUnit } from '../utils/unitHelpers.js';
 import {
   computeDueDate,
   recalculateInvoicePaymentStatus,
   resolvePaymentStatus,
 } from '../utils/accountingHelpers.js';
 import { diffObjects, logAudit } from '../utils/auditLogger.js';
+import { computeGstBreakdown } from '../utils/gstHelpers.js';
+import { analyzeSerialNumbers } from '../utils/serialAudit.js';
 
 const router = express.Router();
 
@@ -29,6 +34,17 @@ function computeInvoiceNumbers(payload) {
     const quantity = Math.max(0, Number(item.quantity) || 0);
     const rate = Math.max(0, Number(item.rate) || 0);
     const amount = round2(quantity * rate);
+    const rawUnitCount =
+      item.unitCount !== null && item.unitCount !== undefined && item.unitCount !== ''
+        ? Math.max(0, Number(item.unitCount) || 0)
+        : null;
+    const unitCount = rawUnitCount && rawUnitCount > 0 ? rawUnitCount : null;
+    const packUnit = unitCount ? normalizeUnit(item.packUnit, '') : normalizeUnit(item.packUnit, '');
+    const rawGstRate =
+      item.gstRate !== null && item.gstRate !== undefined && item.gstRate !== ''
+        ? Math.min(100, Math.max(0, Number(item.gstRate)))
+        : null;
+    const gstRate = Number.isFinite(rawGstRate) ? rawGstRate : null;
     return {
       productId: item.productId || null,
       name: String(item.name || '').trim(),
@@ -36,24 +52,36 @@ function computeInvoiceNumbers(payload) {
       usageNote: String(item.usageNote || '').trim(),
       hsnCode: String(item.hsnCode || '').trim(),
       quantity,
-      unit: String(item.unit || 'LTR').toUpperCase().trim(),
+      unit: normalizeUnit(item.unit, 'LTR'),
+      unitCount,
+      packUnit,
       rate,
+      gstRate,
       amount,
     };
   });
 
   const subTotal = round2(items.reduce((sum, item) => sum + item.amount, 0));
   const hammaliFreight = round2(Math.max(0, Number(payload.hammaliFreight) || 0));
-  const taxableValue = round2(subTotal + hammaliFreight);
-
   const taxType = payload.taxType === 'IGST' ? 'IGST' : 'CGST_SGST';
-  const cgstRate = taxType === 'CGST_SGST' ? Math.max(0, Number(payload.cgstRate) || 0) : 0;
-  const sgstRate = taxType === 'CGST_SGST' ? Math.max(0, Number(payload.sgstRate) || 0) : 0;
-  const igstRate = taxType === 'IGST' ? Math.max(0, Number(payload.igstRate) || 0) : 0;
 
-  const cgstAmount = taxType === 'CGST_SGST' ? round2((taxableValue * cgstRate) / 100) : 0;
-  const sgstAmount = taxType === 'CGST_SGST' ? round2((taxableValue * sgstRate) / 100) : 0;
-  const igstAmount = taxType === 'IGST' ? round2((taxableValue * igstRate) / 100) : 0;
+  const {
+    taxableValue,
+    cgstRate,
+    cgstAmount,
+    sgstRate,
+    sgstAmount,
+    igstRate,
+    igstAmount,
+  } = computeGstBreakdown({
+    items,
+    subTotal,
+    hammaliFreight,
+    taxType,
+    cgstRate: payload.cgstRate,
+    sgstRate: payload.sgstRate,
+    igstRate: payload.igstRate,
+  });
 
   const preRoundTotal = round2(taxableValue + cgstAmount + sgstAmount + igstAmount);
   const roundOff = round2(Number(payload.roundOff) || 0);
@@ -78,8 +106,39 @@ function computeInvoiceNumbers(payload) {
   };
 }
 
-async function syncMasterRecords(invoice) {
-  // Upsert customer and link lastBillId
+async function syncMasterRecords(invoice, approvedCustomerRates = []) {
+  // 1. Link products first so productId exists on invoice items
+  let itemsChanged = false;
+  const productIdByName = new Map();
+  for (const item of invoice.items) {
+    if (!item.name) continue;
+    let existing = item.productId ? await Product.findById(item.productId) : null;
+    if (!existing) {
+      existing = await Product.findOne({
+        name: new RegExp(`^${escapeRegex(item.name)}$`, 'i'),
+      });
+    }
+    if (!existing) {
+      existing = await Product.create({
+        name: item.name,
+        packingNote: item.packingNote || '',
+        usageNote: item.usageNote || '',
+        hsnCode: item.hsnCode || '',
+        unit: normalizeUnit(item.unit, 'LTR'),
+        defaultRate: item.rate || 0,
+      });
+    }
+    productIdByName.set(item.name.trim().toLowerCase(), existing._id);
+    if (!item.productId || String(item.productId) !== String(existing._id)) {
+      item.productId = existing._id;
+      itemsChanged = true;
+    }
+  }
+  if (itemsChanged) {
+    await invoice.save();
+  }
+
+  // 2. Link / create customer WITHOUT overwriting existing customer addresses or saved rates
   if (invoice.customer?.name) {
     let customer = null;
     if (invoice.customerId) {
@@ -92,14 +151,88 @@ async function syncMasterRecords(invoice) {
     }
 
     if (customer) {
-      customer.address = invoice.customer.address || customer.address;
-      customer.gstin = invoice.customer.gstin || customer.gstin;
-      customer.state = invoice.customer.state || customer.state;
-      customer.stateCode = invoice.customer.stateCode || customer.stateCode;
-      customer.placeOfSupply = invoice.customer.placeOfSupply || customer.placeOfSupply;
+      // Only seed default address if customer had no address at all
+      if (!customer.address && invoice.customer.address) {
+        customer.address = invoice.customer.address;
+      }
+      if (!customer.gstin && invoice.customer.gstin) {
+        customer.gstin = invoice.customer.gstin;
+      }
+      if (!customer.state && invoice.customer.state) {
+        customer.state = invoice.customer.state;
+      }
+      if (!customer.stateCode && invoice.customer.stateCode) {
+        customer.stateCode = invoice.customer.stateCode;
+      }
+      if (!customer.placeOfSupply && invoice.customer.placeOfSupply) {
+        customer.placeOfSupply = invoice.customer.placeOfSupply;
+      }
+      if (!Array.isArray(customer.addresses) || customer.addresses.length === 0) {
+        customer.addresses = [
+          {
+            label: invoice.customer.addressLabel || 'Main Address',
+            address: customer.address || invoice.customer.address || '',
+            gstin: customer.gstin || invoice.customer.gstin || '',
+            state: customer.state || invoice.customer.state || '',
+            stateCode: customer.stateCode || invoice.customer.stateCode || '',
+            placeOfSupply: customer.placeOfSupply || invoice.customer.placeOfSupply || '',
+            isDefault: true,
+          },
+        ];
+      }
+
+      // Apply only explicitly approved customer rate updates
+      if (Array.isArray(approvedCustomerRates) && approvedCustomerRates.length > 0) {
+        const rates = Array.isArray(customer.customRates) ? [...customer.customRates] : [];
+        for (const entry of approvedCustomerRates) {
+          const pName = String(entry.productName || entry.name || '').trim();
+          const pUnit = normalizeUnit(entry.unit, 'LTR');
+          const pRate = Math.max(0, Number(entry.rate) || 0);
+          if (!pName) continue;
+          const pId = entry.productId || productIdByName.get(pName.toLowerCase()) || null;
+
+          const existingIdx = rates.findIndex(
+            (r) =>
+              normalizeUnit(r.unit, 'LTR') === pUnit &&
+              ((pId && r.productId && String(r.productId) === String(pId)) ||
+                String(r.productName || '').trim().toLowerCase() === pName.toLowerCase())
+          );
+          if (existingIdx >= 0) {
+            rates[existingIdx].rate = pRate;
+            rates[existingIdx].productId = pId || rates[existingIdx].productId;
+            rates[existingIdx].productName = pName;
+            rates[existingIdx].updatedAt = new Date();
+          } else {
+            rates.push({
+              productId: pId,
+              productName: pName,
+              unit: pUnit,
+              rate: pRate,
+              updatedAt: new Date(),
+            });
+          }
+        }
+        customer.customRates = rates;
+      }
+
       customer.lastBillId = invoice._id;
       await customer.save();
     } else {
+      const initialRates = Array.isArray(approvedCustomerRates)
+        ? approvedCustomerRates
+            .filter((r) => String(r.productName || r.name || '').trim())
+            .map((r) => {
+              const pName = String(r.productName || r.name || '').trim();
+              return {
+                productId: r.productId || productIdByName.get(pName.toLowerCase()) || null,
+                productName: pName,
+                unit: normalizeUnit(r.unit, 'LTR'),
+                rate: Math.max(0, Number(r.rate) || 0),
+                updatedAt: new Date(),
+              };
+            })
+        : [];
+
       customer = await Customer.create({
         name: invoice.customer.name,
         address: invoice.customer.address || '',
@@ -107,6 +240,18 @@ async function syncMasterRecords(invoice) {
         state: invoice.customer.state || '',
         stateCode: invoice.customer.stateCode || '',
         placeOfSupply: invoice.customer.placeOfSupply || '',
+        addresses: [
+          {
+            label: invoice.customer.addressLabel || 'Main Address',
+            address: invoice.customer.address || '',
+            gstin: invoice.customer.gstin || '',
+            state: invoice.customer.state || '',
+            stateCode: invoice.customer.stateCode || '',
+            placeOfSupply: invoice.customer.placeOfSupply || '',
+            isDefault: true,
+          },
+        ],
+        customRates: initialRates,
         lastBillId: invoice._id,
       });
     }
@@ -116,67 +261,120 @@ async function syncMasterRecords(invoice) {
       await invoice.save();
     }
   }
-
-  // Upsert products and link productId onto invoice items for stock tracking
-  let itemsChanged = false;
-  for (const item of invoice.items) {
-    if (!item.name) continue;
-    let existing = await Product.findOne({
-      name: new RegExp(`^${escapeRegex(item.name)}$`, 'i'),
-    });
-    if (existing) {
-      existing.packingNote = item.packingNote || existing.packingNote;
-      existing.usageNote = item.usageNote || existing.usageNote;
-      existing.hsnCode = item.hsnCode || existing.hsnCode;
-      existing.unit = item.unit || existing.unit;
-      existing.defaultRate = item.rate || existing.defaultRate;
-      await existing.save();
-    } else {
-      existing = await Product.create({
-        name: item.name,
-        packingNote: item.packingNote || '',
-        usageNote: item.usageNote || '',
-        hsnCode: item.hsnCode || '',
-        unit: item.unit || 'LTR',
-        defaultRate: item.rate || 0,
-      });
-    }
-    if (!item.productId || String(item.productId) !== String(existing._id)) {
-      item.productId = existing._id;
-      itemsChanged = true;
-    }
-  }
-  if (itemsChanged) {
-    await invoice.save();
-  }
 }
+
+async function getNextAvailableSerial(financialYear) {
+  const settings = await Settings.findOne({ key: 'company_settings' })
+    .select('startingSerialNumber allowDuplicateBills allowRepeatedSerialNumbers')
+    .lean();
+  const startingSerial = settings?.startingSerialNumber || 1;
+
+  const latestNumeric = await Invoice.findOne({
+    financialYear,
+    serialNumeric: { $ne: null },
+  })
+    .sort({ serialNumeric: -1 })
+    .select('serialNumeric')
+    .lean();
+
+  const nextNumber = latestNumeric?.serialNumeric
+    ? Math.max(latestNumeric.serialNumeric + 1, startingSerial)
+    : startingSerial;
+
+  return { nextSerial: String(nextNumber), settings };
+}
+
+// GET /api/invoices/serial-audit?financialYear=2026-27
+router.get('/serial-audit', protect, async (req, res) => {
+  try {
+    const financialYear = String(
+      req.query.financialYear || getIndianFinancialYear(todayYmd())
+    ).trim();
+    const docs = await Invoice.find({ financialYear })
+      .select('serialNumber invoiceDate customer.name grandTotal isCancelled isDeleted')
+      .lean();
+    const report = analyzeSerialNumbers(docs);
+    return res.json({ financialYear, ...report });
+  } catch (error) {
+    return res.status(500).json({ message: error.message || 'Failed to run serial audit' });
+  }
+});
 
 // GET /api/invoices/next-serial?date=YYYY-MM-DD
 router.get('/next-serial', protect, async (req, res) => {
   try {
-    const date = req.query.date ? new Date(req.query.date) : new Date();
-    const financialYear = getIndianFinancialYear(date);
-
-    const settings = await Settings.findOne({ key: 'company_settings' });
-    const startingSerial = settings?.startingSerialNumber || 1;
-
-    const latestNumeric = await Invoice.findOne({
-      financialYear,
-      serialNumeric: { $ne: null },
-    })
-      .sort({ serialNumeric: -1 })
-      .select('serialNumeric');
-
-    const nextNumber = latestNumeric?.serialNumeric
-      ? Math.max(latestNumeric.serialNumeric + 1, startingSerial)
-      : startingSerial;
+    const dateYmd = normalizeYmd(req.query.date) || todayYmd();
+    const financialYear = getIndianFinancialYear(dateYmd);
+    const { nextSerial } = await getNextAvailableSerial(financialYear);
 
     return res.json({
-      serialNumber: String(nextNumber),
+      serialNumber: nextSerial,
       financialYear,
     });
   } catch (error) {
     return res.status(500).json({ message: 'Failed to generate next serial', error: error.message });
+  }
+});
+
+// GET /api/invoices/check-serial?serialNumber=...&date=YYYY-MM-DD&excludeId=...
+router.get('/check-serial', protect, async (req, res) => {
+  try {
+    const cleanSerial = String(req.query.serialNumber || '').trim();
+    const invoiceDate = normalizeYmd(req.query.date) || todayYmd();
+    const financialYear = getIndianFinancialYear(invoiceDate);
+    const excludeId = String(req.query.excludeId || '').trim();
+    const { nextSerial, settings } = await getNextAvailableSerial(financialYear);
+    const allowRepeatedSerialNumbers = Boolean(settings?.allowRepeatedSerialNumbers);
+
+    if (!cleanSerial) {
+      return res.json({
+        exists: false,
+        financialYear,
+        allowRepeatedSerialNumbers,
+        suggestedSerial: nextSerial,
+        invoice: null,
+      });
+    }
+
+    const filter = {
+      financialYear,
+      serialNumber: cleanSerial,
+      isDeleted: false,
+    };
+    if (/^[0-9a-fA-F]{24}$/.test(excludeId)) {
+      filter._id = { $ne: excludeId };
+    }
+
+    const existing = await Invoice.findOne(filter)
+      .sort({ createdAt: -1 })
+      .select('_id serialNumber invoiceDate financialYear customer.name')
+      .lean();
+
+    if (!existing) {
+      return res.json({
+        exists: false,
+        financialYear,
+        allowRepeatedSerialNumbers,
+        suggestedSerial: nextSerial,
+        invoice: null,
+      });
+    }
+
+    return res.json({
+      exists: true,
+      financialYear,
+      allowRepeatedSerialNumbers,
+      suggestedSerial: nextSerial,
+      invoice: {
+        _id: existing._id,
+        serialNumber: existing.serialNumber,
+        customerName: existing.customer?.name || 'Unknown Customer',
+        invoiceDate: existing.invoiceDate,
+        financialYear: existing.financialYear,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ message: 'Failed to check serial number', error: error.message });
   }
 });
 
@@ -199,34 +397,13 @@ router.post('/batch', protect, async (req, res) => {
   }
 });
 
-function parseFlexibleDate(val) {
-  if (!val) return new Date();
-  if (val instanceof Date && !Number.isNaN(val.getTime())) return val;
-  const s = String(val).trim();
-  // Match DD/MM/YY or DD/MM/YYYY or DD-MM-YYYY
-  const m = /^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/.exec(s);
-  if (m) {
-    const day = Number(m[1]);
-    const month = Number(m[2]) - 1;
-    let year = Number(m[3]);
-    if (year < 100) year += 2000;
-    const d = new Date(Date.UTC(year, month, day));
-    if (!Number.isNaN(d.getTime())) return d;
-  }
-  const parsed = new Date(s);
-  return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
-}
-
 // POST /api/invoices/import
 router.post('/import', protect, async (req, res) => {
   try {
     const rawBills = Array.isArray(req.body?.bills) ? req.body.bills : [];
-    const duplicateMode =
-      req.body?.duplicateMode === 'overwrite'
-        ? 'overwrite'
-        : req.body?.duplicateMode === 'allow'
-          ? 'allow'
-          : 'skip';
+    const duplicateMode = ['overwrite', 'create', 'skip'].includes(req.body?.duplicateMode)
+      ? req.body.duplicateMode
+      : 'skip';
 
     if (rawBills.length === 0) {
       return res.status(400).json({ message: 'No bills provided to import' });
@@ -260,12 +437,25 @@ router.post('/import', protect, async (req, res) => {
         continue;
       }
 
-      const invoiceDate = parseFlexibleDate(b.invoiceDate);
+      const invoiceDate = normalizeYmd(b.invoiceDate) || todayYmd();
       const financialYear = String(b.financialYear || '').trim() || getIndianFinancialYear(invoiceDate);
       const numericVal = /^\d+$/.test(serialNumber) ? Number(serialNumber) : null;
 
-      // Infer GST % rates from raw amounts when imported file didn't specify percentages
-      const payloadForCalc = { ...b, items: rawItems };
+      const payloadForCalc = {
+        ...b,
+        items: rawItems.map((it) => {
+          const noteMatch = /^\s*(\d+(?:\.\d+)?)\s+([A-Za-z]+)\s*[x×]/i.exec(
+            String(it.packingNote || '')
+          );
+          const hasUnitCount =
+            it.unitCount !== null && it.unitCount !== undefined && Number(it.unitCount) > 0;
+          return {
+            ...it,
+            unitCount: hasUnitCount ? Number(it.unitCount) : noteMatch ? Number(noteMatch[1]) : null,
+            packUnit: it.packUnit || (noteMatch ? String(noteMatch[2]).toUpperCase() : ''),
+          };
+        }),
+      };
       const preSub = round2(
         rawItems.reduce(
           (s, i) => s + Math.max(0, Number(i.quantity) || 0) * Math.max(0, Number(i.rate) || 0),
@@ -290,7 +480,7 @@ router.post('/import', protect, async (req, res) => {
       }
 
       const calculated = computeInvoiceNumbers(payloadForCalc);
-      const dueDate = b.dueDate ? parseFlexibleDate(b.dueDate) : computeDueDate(invoiceDate, 30);
+      const dueDate = b.dueDate ? normalizeYmd(b.dueDate) : computeDueDate(invoiceDate, 30);
 
       let initialPaid = Math.max(0, Number(b.paidAmount) || 0);
       if (String(b.paymentStatus || '').toLowerCase() === 'paid' && initialPaid === 0) {
@@ -305,6 +495,7 @@ router.post('/import', protect, async (req, res) => {
       });
 
       const customerObj = {
+        addressLabel: String(b.customer?.addressLabel || '').trim(),
         name: customerName,
         address: String(b.customer?.address || b.customerAddress || '').trim(),
         gstin: String(b.customer?.gstin || b.customerGstin || '').toUpperCase().trim(),
@@ -313,12 +504,17 @@ router.post('/import', protect, async (req, res) => {
         placeOfSupply: String(b.customer?.placeOfSupply || b.placeOfSupply || '').trim(),
       };
 
+      // Match exact bill identity (FY + serialNumber + invoiceDate + customer name) so distinct
+      // bills sharing the same serial number (e.g. #920 baabji paints & #920 KS Enterprises)
+      // are imported as separate bills instead of skipping or overwriting each other.
       const existing =
-        duplicateMode === 'allow'
+        duplicateMode === 'create'
           ? null
           : await Invoice.findOne({
               financialYear,
               serialNumber,
+              invoiceDate,
+              'customer.name': new RegExp(`^${escapeRegex(customerName)}$`, 'i'),
               isDeleted: false,
             });
 
@@ -332,15 +528,17 @@ router.post('/import', protect, async (req, res) => {
         existing.dueDate = dueDate;
         existing.purchaseOrderNumber = String(b.purchaseOrderNumber || '').trim();
         existing.vehicleNumber = String(b.vehicleNumber || '').toUpperCase().trim();
+        if (b.showVehicleNumber !== undefined) {
+          existing.showVehicleNumber = Boolean(b.showVehicleNumber);
+        }
+        if (b.showStampSeal !== undefined) {
+          existing.showStampSeal = Boolean(b.showStampSeal);
+        }
         existing.customer = customerObj;
         Object.assign(existing, calculated);
-        if (initialPaid > 0) {
-          existing.paidAmount = payInfo.paidAmount;
-        }
-        existing.balanceDue = payInfo.balanceDue;
-        existing.paymentStatus = payInfo.paymentStatus;
         await existing.save();
         await syncMasterRecords(existing);
+        await recalculateInvoicePaymentStatus(existing._id);
         updated += 1;
         continue;
       }
@@ -353,8 +551,10 @@ router.post('/import', protect, async (req, res) => {
         dueDate,
         purchaseOrderNumber: String(b.purchaseOrderNumber || '').trim(),
         vehicleNumber: String(b.vehicleNumber || '').toUpperCase().trim(),
-        paidAmount: payInfo.paidAmount,
-        balanceDue: payInfo.balanceDue,
+        showVehicleNumber: b.showVehicleNumber !== undefined ? Boolean(b.showVehicleNumber) : true,
+        showStampSeal: b.showStampSeal !== undefined ? Boolean(b.showStampSeal) : true,
+        paidAmount: 0,
+        balanceDue: calculated.grandTotal,
         paymentStatus: payInfo.paymentStatus,
         copyTypes: {
           originalForBuyer: Boolean(b.copyTypes?.originalForBuyer ?? true),
@@ -365,6 +565,30 @@ router.post('/import', protect, async (req, res) => {
         ...calculated,
       });
       await syncMasterRecords(created);
+
+      // Sync a linked Payment receipt when imported bills already have a Paid Amount
+      if (payInfo.paidAmount > 0.005) {
+        await Payment.create({
+          type: 'receipt',
+          partyType: 'customer',
+          customerId: created.customerId || null,
+          invoiceId: created._id,
+          invoiceSerial: created.serialNumber,
+          partyName: created.customer.name,
+          paymentDate: created.invoiceDate,
+          financialYear: created.financialYear,
+          amount: payInfo.paidAmount,
+          mode: ['Cash', 'UPI', 'Bank', 'Cheque'].includes(b.paymentMode)
+            ? b.paymentMode
+            : 'Cash',
+          note: 'Imported with bill',
+        });
+        await recalculateInvoicePaymentStatus(created._id);
+      } else {
+        created.balanceDue = payInfo.balanceDue;
+        created.paymentStatus = payInfo.paymentStatus;
+        await created.save();
+      }
       imported += 1;
     }
 
@@ -418,14 +642,12 @@ router.get('/', protect, async (req, res) => {
       filter.isCancelled = { $ne: true };
     }
 
-    if (from || to) {
+    const fromYmd = normalizeYmd(from);
+    const toYmd = normalizeYmd(to);
+    if (fromYmd || toYmd) {
       filter.invoiceDate = {};
-      if (from) {
-        filter.invoiceDate.$gte = new Date(`${from}T00:00:00.000Z`);
-      }
-      if (to) {
-        filter.invoiceDate.$lte = new Date(`${to}T23:59:59.999Z`);
-      }
+      if (fromYmd) filter.invoiceDate.$gte = fromYmd;
+      if (toYmd) filter.invoiceDate.$lte = toYmd;
     }
 
     const search = String(q).trim();
@@ -462,6 +684,10 @@ router.get('/', protect, async (req, res) => {
 
     let invoices = rawInvoices.map((inv) => {
       const obj = inv.toObject();
+      obj.invoiceDate = normalizeYmd(obj.invoiceDate) || obj.invoiceDate;
+      if (obj.dueDate) obj.dueDate = normalizeYmd(obj.dueDate);
+      if (obj.showVehicleNumber === undefined) obj.showVehicleNumber = true;
+      if (obj.showStampSeal === undefined) obj.showStampSeal = true;
       if (!obj.isCancelled && !obj.isDeleted) {
         const resolved = resolvePaymentStatus({
           totalAmount: obj.grandTotal,
@@ -498,7 +724,12 @@ router.get('/:id', protect, async (req, res) => {
     if (!invoice) {
       return res.status(404).json({ message: 'Invoice not found' });
     }
-    return res.json(invoice);
+    const obj = invoice.toObject();
+    obj.invoiceDate = normalizeYmd(obj.invoiceDate) || obj.invoiceDate;
+    if (obj.dueDate) obj.dueDate = normalizeYmd(obj.dueDate);
+    if (obj.showVehicleNumber === undefined) obj.showVehicleNumber = true;
+    if (obj.showStampSeal === undefined) obj.showStampSeal = true;
+    return res.json(obj);
   } catch (error) {
     return res.status(500).json({ message: 'Failed to fetch invoice', error: error.message });
   }
@@ -517,24 +748,40 @@ router.post('/', protect, async (req, res) => {
       return res.status(400).json({ message: 'Customer name is required' });
     }
 
-    const invoiceDate = req.body.invoiceDate ? new Date(req.body.invoiceDate) : new Date();
+    const invoiceDate = normalizeYmd(req.body.invoiceDate) || todayYmd();
     const financialYear = getIndianFinancialYear(invoiceDate);
+    const { nextSerial, settings } = await getNextAvailableSerial(financialYear);
 
-    const allowDuplicate = Boolean(req.body.allowDuplicate);
-
-    // Check duplicate serial number within the same financial year
-    const duplicate = await Invoice.findOne({
-      financialYear,
-      serialNumber,
-      isDeleted: false,
-    });
-    if (duplicate && !allowDuplicate) {
-      return res.status(409).json({
-        duplicateSerial: true,
-        serialNumber,
-        financialYear,
-        message: `Serial number "${serialNumber}" already exists in Financial Year ${financialYear}.`,
+    // Enforce Duplicate Bill permission if request originates from Duplicate flow
+    if (req.body.isDuplicateCopy && !settings?.allowDuplicateBills) {
+      return res.status(403).json({
+        message: 'Duplicate bills are disabled in Settings.',
+        code: 'DUPLICATE_BILLS_DISABLED',
       });
+    }
+
+    // Enforce Repeated Serial Number permission on backend
+    if (!settings?.allowRepeatedSerialNumbers) {
+      const existingSerial = await Invoice.findOne({
+        financialYear,
+        serialNumber,
+        isDeleted: false,
+      })
+        .select('_id serialNumber customer.name invoiceDate')
+        .lean();
+      if (existingSerial) {
+        return res.status(409).json({
+          message: 'This serial number already exists',
+          code: 'SERIAL_EXISTS',
+          suggestedSerial: nextSerial,
+          existing: {
+            _id: existingSerial._id,
+            serialNumber: existingSerial.serialNumber,
+            customerName: existingSerial.customer?.name || 'Unknown Customer',
+            invoiceDate: existingSerial.invoiceDate,
+          },
+        });
+      }
     }
 
     const calculated = computeInvoiceNumbers(req.body);
@@ -555,7 +802,7 @@ router.post('/', protect, async (req, res) => {
       if (cust && cust.creditDays !== undefined) creditDays = cust.creditDays;
     }
     const dueDate = req.body.dueDate
-      ? new Date(req.body.dueDate)
+      ? normalizeYmd(req.body.dueDate)
       : computeDueDate(invoiceDate, creditDays);
     const initPay = resolvePaymentStatus({
       totalAmount: calculated.grandTotal,
@@ -572,6 +819,10 @@ router.post('/', protect, async (req, res) => {
       dueDate,
       purchaseOrderNumber: String(req.body.purchaseOrderNumber || '').trim(),
       vehicleNumber: String(req.body.vehicleNumber || '').toUpperCase().trim(),
+      showVehicleNumber:
+        req.body.showVehicleNumber !== undefined ? Boolean(req.body.showVehicleNumber) : true,
+      showStampSeal:
+        req.body.showStampSeal !== undefined ? Boolean(req.body.showStampSeal) : true,
       paidAmount: initPay.paidAmount,
       balanceDue: initPay.balanceDue,
       paymentStatus: initPay.paymentStatus,
@@ -582,6 +833,7 @@ router.post('/', protect, async (req, res) => {
       },
       customerId: req.body.customerId || null,
       customer: {
+        addressLabel: String(req.body.customer?.addressLabel || '').trim(),
         name: customerName,
         address: String(req.body.customer?.address || '').trim(),
         gstin: String(req.body.customer?.gstin || '').toUpperCase().trim(),
@@ -592,7 +844,7 @@ router.post('/', protect, async (req, res) => {
       ...calculated,
     });
 
-    await syncMasterRecords(invoice);
+    await syncMasterRecords(invoice, req.body.updateCustomerRates);
     await logAudit({
       user: req.user,
       action: 'CREATE',
@@ -603,11 +855,6 @@ router.post('/', protect, async (req, res) => {
     });
     return res.status(201).json(invoice);
   } catch (error) {
-    if (error.code === 11000) {
-      return res.status(409).json({
-        message: 'Duplicate serial number within this financial year is not allowed',
-      });
-    }
     return res.status(400).json({ message: 'Failed to create invoice', error: error.message });
   }
 });
@@ -630,24 +877,39 @@ router.put('/:id', protect, async (req, res) => {
       return res.status(400).json({ message: 'Customer name is required' });
     }
 
-    const invoiceDate = req.body.invoiceDate ? new Date(req.body.invoiceDate) : existing.invoiceDate;
+    const invoiceDate = req.body.invoiceDate
+      ? normalizeYmd(req.body.invoiceDate) || existing.invoiceDate
+      : existing.invoiceDate;
     const financialYear = getIndianFinancialYear(invoiceDate);
 
-    const allowDuplicate = Boolean(req.body.allowDuplicate);
-
-    const duplicate = await Invoice.findOne({
-      _id: { $ne: existing._id },
-      financialYear,
-      serialNumber,
-      isDeleted: false,
-    });
-    if (duplicate && !allowDuplicate) {
-      return res.status(409).json({
-        duplicateSerial: true,
-        serialNumber,
-        financialYear,
-        message: `Serial number "${serialNumber}" already exists in Financial Year ${financialYear}.`,
-      });
+    // Enforce Repeated Serial Number permission when editing changes serial number or FY
+    const serialOrFyChanged =
+      serialNumber !== existing.serialNumber || financialYear !== existing.financialYear;
+    if (serialOrFyChanged) {
+      const { nextSerial, settings } = await getNextAvailableSerial(financialYear);
+      if (!settings?.allowRepeatedSerialNumbers) {
+        const conflict = await Invoice.findOne({
+          _id: { $ne: existing._id },
+          financialYear,
+          serialNumber,
+          isDeleted: false,
+        })
+          .select('_id serialNumber customer.name invoiceDate')
+          .lean();
+        if (conflict) {
+          return res.status(409).json({
+            message: 'This serial number already exists',
+            code: 'SERIAL_EXISTS',
+            suggestedSerial: nextSerial,
+            existing: {
+              _id: conflict._id,
+              serialNumber: conflict.serialNumber,
+              customerName: conflict.customer?.name || 'Unknown Customer',
+              invoiceDate: conflict.invoiceDate,
+            },
+          });
+        }
+      }
     }
 
     const calculated = computeInvoiceNumbers(req.body);
@@ -661,6 +923,8 @@ router.put('/:id', protect, async (req, res) => {
       dueDate: existing.dueDate,
       purchaseOrderNumber: existing.purchaseOrderNumber || '',
       vehicleNumber: existing.vehicleNumber || '',
+      showVehicleNumber: existing.showVehicleNumber !== false,
+      showStampSeal: existing.showStampSeal !== false,
       customerName: existing.customer?.name,
       taxableValue: existing.taxableValue,
       grandTotal: existing.grandTotal,
@@ -672,8 +936,14 @@ router.put('/:id', protect, async (req, res) => {
     existing.invoiceDate = invoiceDate;
     existing.purchaseOrderNumber = String(req.body.purchaseOrderNumber || '').trim();
     existing.vehicleNumber = String(req.body.vehicleNumber || '').toUpperCase().trim();
+    if (req.body.showVehicleNumber !== undefined) {
+      existing.showVehicleNumber = Boolean(req.body.showVehicleNumber);
+    }
+    if (req.body.showStampSeal !== undefined) {
+      existing.showStampSeal = Boolean(req.body.showStampSeal);
+    }
     if (req.body.dueDate) {
-      existing.dueDate = new Date(req.body.dueDate);
+      existing.dueDate = normalizeYmd(req.body.dueDate);
     } else if (!existing.dueDate) {
       existing.dueDate = computeDueDate(invoiceDate, 30);
     }
@@ -684,6 +954,7 @@ router.put('/:id', protect, async (req, res) => {
     };
     existing.customerId = req.body.customerId || existing.customerId;
     existing.customer = {
+      addressLabel: String(req.body.customer?.addressLabel || '').trim(),
       name: customerName,
       address: String(req.body.customer?.address || '').trim(),
       gstin: String(req.body.customer?.gstin || '').toUpperCase().trim(),
@@ -694,7 +965,7 @@ router.put('/:id', protect, async (req, res) => {
     Object.assign(existing, calculated);
 
     await existing.save();
-    await syncMasterRecords(existing);
+    await syncMasterRecords(existing, req.body.updateCustomerRates);
     const updatedInvoice = await recalculateInvoicePaymentStatus(existing._id);
 
     const changes = diffObjects(
@@ -705,6 +976,8 @@ router.put('/:id', protect, async (req, res) => {
         dueDate: existing.dueDate,
         purchaseOrderNumber: existing.purchaseOrderNumber || '',
         vehicleNumber: existing.vehicleNumber || '',
+        showVehicleNumber: existing.showVehicleNumber !== false,
+        showStampSeal: existing.showStampSeal !== false,
         customerName: existing.customer?.name,
         taxableValue: existing.taxableValue,
         grandTotal: existing.grandTotal,
@@ -715,6 +988,8 @@ router.put('/:id', protect, async (req, res) => {
         'dueDate',
         'purchaseOrderNumber',
         'vehicleNumber',
+        'showVehicleNumber',
+        'showStampSeal',
         'customerName',
         'taxableValue',
         'grandTotal',
@@ -733,12 +1008,37 @@ router.put('/:id', protect, async (req, res) => {
 
     return res.json(updatedInvoice || existing);
   } catch (error) {
-    if (error.code === 11000) {
-      return res.status(409).json({
-        message: 'Duplicate serial number within this financial year is not allowed',
-      });
-    }
     return res.status(400).json({ message: 'Failed to update invoice', error: error.message });
+  }
+});
+
+// PATCH /api/invoices/:id/vehicle-visibility
+router.patch('/:id/vehicle-visibility', protect, async (req, res) => {
+  try {
+    const invoice = await Invoice.findById(req.params.id);
+    if (!invoice) {
+      return res.status(404).json({ message: 'Invoice not found' });
+    }
+    invoice.showVehicleNumber = Boolean(req.body?.showVehicleNumber);
+    await invoice.save();
+    return res.json(invoice);
+  } catch (error) {
+    return res.status(500).json({ message: 'Failed to update vehicle visibility', error: error.message });
+  }
+});
+
+// PATCH /api/invoices/:id/stamp-visibility
+router.patch('/:id/stamp-visibility', protect, async (req, res) => {
+  try {
+    const invoice = await Invoice.findById(req.params.id);
+    if (!invoice) {
+      return res.status(404).json({ message: 'Invoice not found' });
+    }
+    invoice.showStampSeal = Boolean(req.body?.showStampSeal);
+    await invoice.save();
+    return res.json(invoice);
+  } catch (error) {
+    return res.status(500).json({ message: 'Failed to update stamp seal visibility', error: error.message });
   }
 });
 
@@ -849,16 +1149,23 @@ router.post('/:id/restore', protect, async (req, res) => {
       return res.status(404).json({ message: 'Invoice not found' });
     }
 
-    const conflict = await Invoice.findOne({
-      _id: { $ne: invoice._id },
-      financialYear: invoice.financialYear,
-      serialNumber: invoice.serialNumber,
-      isDeleted: false,
-    });
-    if (conflict) {
-      return res.status(409).json({
-        message: `Cannot restore: serial number "${invoice.serialNumber}" is already in use for FY ${invoice.financialYear}`,
-      });
+    const { nextSerial, settings } = await getNextAvailableSerial(invoice.financialYear);
+    if (!settings?.allowRepeatedSerialNumbers) {
+      const conflict = await Invoice.findOne({
+        _id: { $ne: invoice._id },
+        financialYear: invoice.financialYear,
+        serialNumber: invoice.serialNumber,
+        isDeleted: false,
+      })
+        .select('_id serialNumber')
+        .lean();
+      if (conflict) {
+        return res.status(409).json({
+          message: 'This serial number already exists',
+          code: 'SERIAL_EXISTS',
+          suggestedSerial: nextSerial,
+        });
+      }
     }
 
     invoice.isDeleted = false;

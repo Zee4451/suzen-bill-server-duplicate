@@ -3,19 +3,16 @@ import Purchase from '../models/Purchase.js';
 import Payment from '../models/Payment.js';
 import Product from '../models/Product.js';
 import StockValuation from '../models/StockValuation.js';
-import { getFinancialYearBounds } from './financialYear.js';
+import { getFinancialYearYmdBounds } from './financialYear.js';
+import { addDaysYmd, diffDaysYmd, normalizeYmd, todayYmd } from './dateUtils.js';
+import { convertToBaseQty, normalizeUnit } from './unitHelpers.js';
 
 export function round2(n) {
   return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }
 
 export function computeDueDate(baseDate, creditDays = 30) {
-  const date = baseDate instanceof Date ? new Date(baseDate) : new Date(baseDate);
-  if (Number.isNaN(date.getTime())) return null;
-  const days = Math.max(0, Number(creditDays) || 0);
-  const due = new Date(date);
-  due.setDate(due.getDate() + days);
-  return due;
+  return addDaysYmd(baseDate, creditDays);
 }
 
 export function startOfDayUTC(d = new Date()) {
@@ -28,6 +25,7 @@ export function resolvePaymentStatus({
   paidAmount,
   dueDate,
   isCancelled = false,
+  asOfDate = null,
 }) {
   const total = round2(Math.max(0, Number(totalAmount) || 0));
   const paid = round2(Math.max(0, Number(paidAmount) || 0));
@@ -39,10 +37,10 @@ export function resolvePaymentStatus({
   if (balanceDue <= 0.005) {
     return { paidAmount: paid, balanceDue: 0, paymentStatus: 'Paid' };
   }
-  if (dueDate) {
-    const today = startOfDayUTC(new Date());
-    const due = startOfDayUTC(new Date(dueDate));
-    if (today > due) {
+  const dueYmd = normalizeYmd(dueDate);
+  if (dueYmd) {
+    const today = normalizeYmd(asOfDate) || todayYmd();
+    if (diffDaysYmd(dueYmd, today) > 0) {
       return { paidAmount: paid, balanceDue, paymentStatus: 'Overdue' };
     }
   }
@@ -117,11 +115,12 @@ export async function recalculatePurchasePaymentStatus(purchaseId) {
 /**
  * Computes stock summary & item-wise movement for a Financial Year
  * based on Product opening stock + active Purchases - active Invoices.
- * Editing, cancelling, or deleting any bill or purchase automatically updates these numbers.
+ * Converts item units (e.g. 1 DRUM = 220 LTR) to each product's base unit.
  */
 export async function computeStockSummary(fy, upToDate = null) {
-  const { startDate, endDate } = getFinancialYearBounds(fy);
-  const effectiveEnd = upToDate && upToDate < endDate ? upToDate : endDate;
+  const { startYmd, endYmd } = getFinancialYearYmdBounds(fy);
+  const upToYmd = upToDate ? normalizeYmd(upToDate) : null;
+  const effectiveEnd = upToYmd && upToYmd < endYmd ? upToYmd : endYmd;
 
   const [stockConfig, products, purchases, invoices] = await Promise.all([
     StockValuation.findOne({ financialYear: fy }),
@@ -129,12 +128,12 @@ export async function computeStockSummary(fy, upToDate = null) {
     Purchase.find({
       isDeleted: false,
       isCancelled: false,
-      purchaseDate: { $gte: startDate, $lte: effectiveEnd },
+      purchaseDate: { $gte: startYmd, $lte: effectiveEnd },
     }),
     Invoice.find({
       isDeleted: false,
       isCancelled: false,
-      invoiceDate: { $gte: startDate, $lte: effectiveEnd },
+      invoiceDate: { $gte: startYmd, $lte: effectiveEnd },
     }),
   ]);
 
@@ -143,15 +142,19 @@ export async function computeStockSummary(fy, upToDate = null) {
     productMap.set(String(p._id), {
       productId: String(p._id),
       name: p.name,
-      unit: p.unit || 'LTR',
+      unit: normalizeUnit(p.unit, 'LTR'),
+      unitConversions: Array.isArray(p.unitConversions) ? p.unitConversions : [],
       openingQty: Number(p.openingQty) || 0,
       openingRate: Number(p.openingRate) || 0,
       costRate: Number(p.costRate) || Number(p.openingRate) || 0,
       defaultRate: Number(p.defaultRate) || 0,
       purchasedQty: 0,
+      purchasedUnitCount: 0,
       purchasedValue: 0,
       soldQty: 0,
+      soldUnitCount: 0,
       soldValue: 0,
+      packUnit: '',
     });
   }
 
@@ -177,8 +180,13 @@ export async function computeStockSummary(fy, upToDate = null) {
       itemizedPurchasesValue += Number(item.amount) || 0;
       const entry = findProductEntry(item);
       if (entry) {
-        entry.purchasedQty += Number(item.quantity) || 0;
+        const baseQty = convertToBaseQty(item.quantity, item.unit || entry.unit, entry);
+        entry.purchasedQty += baseQty;
         entry.purchasedValue += Number(item.amount) || 0;
+        if (Number(item.unitCount) > 0) {
+          entry.purchasedUnitCount += Number(item.unitCount);
+          if (!entry.packUnit && item.packUnit) entry.packUnit = normalizeUnit(item.packUnit, '');
+        }
       }
     }
   }
@@ -191,8 +199,13 @@ export async function computeStockSummary(fy, upToDate = null) {
       itemizedSalesValue += Number(item.amount) || 0;
       const entry = findProductEntry(item);
       if (entry) {
-        entry.soldQty += Number(item.quantity) || 0;
+        const baseQty = convertToBaseQty(item.quantity, item.unit || entry.unit, entry);
+        entry.soldQty += baseQty;
         entry.soldValue += Number(item.amount) || 0;
+        if (Number(item.unitCount) > 0) {
+          entry.soldUnitCount += Number(item.unitCount);
+          if (!entry.packUnit && item.packUnit) entry.packUnit = normalizeUnit(item.packUnit, '');
+        }
       }
     }
   }
@@ -220,13 +233,18 @@ export async function computeStockSummary(fy, upToDate = null) {
       productId: entry.productId,
       name: entry.name,
       unit: entry.unit,
+      unitConversions: entry.unitConversions,
       openingQty: round2(entry.openingQty),
       openingValue: openingVal,
       purchasedQty: round2(entry.purchasedQty),
+      purchasedUnitCount: round2(entry.purchasedUnitCount),
       purchasedValue: round2(entry.purchasedValue),
       soldQty: round2(entry.soldQty),
+      soldUnitCount: round2(entry.soldUnitCount),
       soldValue: round2(entry.soldValue),
       closingQty,
+      closingUnitCount: Math.max(0, round2(entry.purchasedUnitCount - entry.soldUnitCount)),
+      packUnit: entry.packUnit || '',
       avgCostRate: round2(avgCostRate),
       closingValue: closingVal,
     });
@@ -237,7 +255,6 @@ export async function computeStockSummary(fy, upToDate = null) {
       ? round2(stockConfig.openingStockValue)
       : round2(productOpeningTotal);
 
-  // If purchases weren't itemized to products or sales exceeded itemized qty, adjust gracefully
   const unallocatedPurchaseVal = Math.max(0, round2(totalPurchasesExclGst - itemizedPurchasesValue));
   const autoClosingStockValue = round2(
     Math.max(

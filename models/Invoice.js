@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { normalizeYmd, todayYmd } from '../utils/dateUtils.js';
 
 const invoiceItemSchema = new mongoose.Schema(
   {
@@ -38,10 +39,27 @@ const invoiceItemSchema = new mongoose.Schema(
       uppercase: true,
       default: 'LTR',
     },
+    unitCount: {
+      type: Number,
+      default: null,
+      min: 0,
+    },
+    packUnit: {
+      type: String,
+      trim: true,
+      uppercase: true,
+      default: '',
+    },
     rate: {
       type: Number,
       required: true,
       min: 0,
+    },
+    gstRate: {
+      type: Number,
+      default: null,
+      min: 0,
+      max: 100,
     },
     amount: {
       type: Number,
@@ -70,9 +88,10 @@ const invoiceSchema = new mongoose.Schema(
       index: true,
     },
     invoiceDate: {
-      type: Date,
+      type: String,
       required: true,
-      default: Date.now,
+      default: () => todayYmd(),
+      set: (v) => normalizeYmd(v) || todayYmd(),
       index: true,
     },
     purchaseOrderNumber: {
@@ -86,6 +105,14 @@ const invoiceSchema = new mongoose.Schema(
       uppercase: true,
       default: '',
     },
+    showVehicleNumber: {
+      type: Boolean,
+      default: true,
+    },
+    showStampSeal: {
+      type: Boolean,
+      default: true,
+    },
     copyTypes: {
       originalForBuyer: { type: Boolean, default: true },
       duplicateForTransporter: { type: Boolean, default: false },
@@ -97,6 +124,7 @@ const invoiceSchema = new mongoose.Schema(
       default: null,
     },
     customer: {
+      addressLabel: { type: String, trim: true, default: '' },
       name: { type: String, required: true, trim: true },
       address: { type: String, trim: true, default: '' },
       gstin: { type: String, trim: true, uppercase: true, default: '' },
@@ -128,7 +156,12 @@ const invoiceSchema = new mongoose.Schema(
     roundOff: { type: Number, default: 0 },
     grandTotal: { type: Number, required: true, min: 0 },
     amountInWords: { type: String, trim: true, default: '' },
-    dueDate: { type: Date, default: null, index: true },
+    dueDate: {
+      type: String,
+      default: null,
+      set: (v) => (v ? normalizeYmd(v) : null),
+      index: true,
+    },
     paidAmount: { type: Number, default: 0, min: 0 },
     balanceDue: { type: Number, default: 0, min: 0 },
     paymentStatus: {
@@ -146,7 +179,7 @@ const invoiceSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-// Index serial numbers within a financial year (duplicates allowed after user confirmation)
+// Index serial numbers per financial year for fast lookup (duplicates are allowed)
 invoiceSchema.index({ financialYear: 1, serialNumber: 1 });
 
 const Invoice = mongoose.model('Invoice', invoiceSchema);

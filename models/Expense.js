@@ -1,11 +1,13 @@
 import mongoose from 'mongoose';
+import { normalizeYmd, todayYmd } from '../utils/dateUtils.js';
 
 const expenseSchema = new mongoose.Schema(
   {
     expenseDate: {
-      type: Date,
+      type: String,
       required: true,
-      default: Date.now,
+      default: () => todayYmd(),
+      set: (v) => normalizeYmd(v) || todayYmd(),
       index: true,
     },
     financialYear: {

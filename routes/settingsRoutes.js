@@ -1,6 +1,6 @@
 import express from 'express';
 import Settings from '../models/Settings.js';
-import { protect } from '../middleware/auth.js';
+import { protect, requireAdmin, requireOwner } from '../middleware/auth.js';
 
 const router = express.Router();
 
@@ -24,8 +24,8 @@ router.get('/', protect, async (req, res) => {
   }
 });
 
-// PUT /api/settings
-router.put('/', protect, async (req, res) => {
+// PUT /api/settings (admin + owner-unlocked only)
+router.put('/', protect, requireAdmin, requireOwner, async (req, res) => {
   try {
     const allowedFields = [
       'companyName',
@@ -33,6 +33,7 @@ router.put('/', protect, async (req, res) => {
       'phones',
       'logoUrl',
       'signatureUrl',
+      'stampUrl',
       'gstin',
       'state',
       'stateCode',
@@ -46,12 +47,17 @@ router.put('/', protect, async (req, res) => {
       'defaultSgstRate',
       'defaultIgstRate',
       'lowStockDefault',
+      'allowDuplicateBills',
+      'allowRepeatedSerialNumbers',
     ];
 
     const updates = {};
     for (const field of allowedFields) {
       if (req.body[field] !== undefined) {
-        updates[field] = req.body[field];
+        updates[field] =
+          field === 'allowDuplicateBills' || field === 'allowRepeatedSerialNumbers'
+            ? Boolean(req.body[field])
+            : req.body[field];
       }
     }
 

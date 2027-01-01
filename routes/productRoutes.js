@@ -2,8 +2,22 @@ import express from 'express';
 import Product from '../models/Product.js';
 import { protect } from '../middleware/auth.js';
 import { logAudit } from '../utils/auditLogger.js';
+import { normalizeUnit } from '../utils/unitHelpers.js';
 
 const router = express.Router();
+
+function sanitizeUnitConversions(rawConversions, baseUnit) {
+  if (!Array.isArray(rawConversions)) return [];
+  const base = normalizeUnit(baseUnit, 'LTR');
+  const map = new Map();
+  for (const conv of rawConversions) {
+    const unit = normalizeUnit(conv?.unit, '');
+    const factor = Number(conv?.factorToBase);
+    if (!unit || unit === base || !Number.isFinite(factor) || factor <= 0) continue;
+    map.set(unit, { unit, factorToBase: factor });
+  }
+  return Array.from(map.values());
+}
 
 // GET /api/products?q=
 router.get('/', protect, async (req, res) => {
@@ -34,25 +48,30 @@ router.post('/', protect, async (req, res) => {
       usageNote,
       hsnCode,
       unit,
+      unitConversions,
       defaultRate,
       costRate,
       openingQty,
       openingRate,
+      minStockLevel,
     } = req.body;
     if (!name || !String(name).trim()) {
       return res.status(400).json({ message: 'Product name is required' });
     }
 
+    const baseUnit = normalizeUnit(unit, 'LTR');
     const product = await Product.create({
       name: String(name).trim(),
       packingNote: packingNote || '',
       usageNote: usageNote || '',
       hsnCode: hsnCode || '',
-      unit: String(unit || 'LTR').toUpperCase().trim(),
+      unit: baseUnit,
+      unitConversions: sanitizeUnitConversions(unitConversions, baseUnit),
       defaultRate: Number(defaultRate) || 0,
       costRate: Number(costRate) || 0,
       openingQty: Math.max(0, Number(openingQty) || 0),
       openingRate: Math.max(0, Number(openingRate) || 0),
+      minStockLevel: minStockLevel !== undefined ? Math.max(0, Number(minStockLevel) || 0) : 50,
     });
 
     await logAudit({
@@ -73,19 +92,25 @@ router.post('/', protect, async (req, res) => {
 // PUT /api/products/:id
 router.put('/:id', protect, async (req, res) => {
   try {
+    const baseUnit = normalizeUnit(req.body.unit, 'LTR');
     const updates = {
       name: req.body.name,
       packingNote: req.body.packingNote,
       usageNote: req.body.usageNote,
       hsnCode: req.body.hsnCode,
-      unit: String(req.body.unit || 'LTR').toUpperCase().trim(),
+      unit: baseUnit,
       defaultRate: Number(req.body.defaultRate) || 0,
     };
+    if (req.body.unitConversions !== undefined) {
+      updates.unitConversions = sanitizeUnitConversions(req.body.unitConversions, baseUnit);
+    }
     if (req.body.costRate !== undefined) updates.costRate = Number(req.body.costRate) || 0;
     if (req.body.openingQty !== undefined)
       updates.openingQty = Math.max(0, Number(req.body.openingQty) || 0);
     if (req.body.openingRate !== undefined)
       updates.openingRate = Math.max(0, Number(req.body.openingRate) || 0);
+    if (req.body.minStockLevel !== undefined)
+      updates.minStockLevel = Math.max(0, Number(req.body.minStockLevel) || 0);
 
     const product = await Product.findByIdAndUpdate(
       req.params.id,
